@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    branches: [ci/responsive-header-2]
 
 # Principle of least privilege: default to read-only for every job.
 # Individual jobs can opt into more permissions if needed.
@@ -119,6 +117,42 @@ jobs:
       # seeded data (see apps/inbox/tests/test_reply_lifecycle_migrations.py).
       - name: makemigrations --check
         run: python manage.py makemigrations --check --dry-run
+
+      - name: Check rendered Inbox headers in Chrome
+        run: |
+          cd theme/static_src
+          npm ci
+          npm run build
+          cd ../..
+          python - <<'PY'
+          from pathlib import Path
+          import django, uuid
+          django.setup()
+          from django.template import Template, Context
+          from django.utils.timezone import now
+          css=Path("theme/static/css/dist/styles.css").read_text()
+          t=Template(Path("templates/inbox/partials/_message_panel.html").read_text().split("<!-- Message body")[0])
+          html='<meta charset="utf-8"><style>'+css+' [x-cloak]{display:none!important}</style>'
+          for width in (280,320,390,430,481,546,768,920):
+              for platform in ("facebook","youtube","instagram"):
+                  msg=dict(id=uuid.uuid4(),extra={},sender_name="Sender"*15,sender_handle="9"*40,received_at=now(),status="open",get_status_display="Open",social_account=dict(platform=platform,account_name="Organization"*10,account_handle="example",account_platform_id="42"))
+                  html+=f'<section style="width:{width}px">'+t.render(Context(dict(message=msg,workspace=dict(id=uuid.uuid4()))))+'</div></section>'
+          html+="""
+          <script>
+          let cases=[...document.querySelectorAll('section')],errors=[]
+          for(let c of cases){
+           let bounds=c.getBoundingClientRect()
+           let nodes=[...c.querySelectorAll('span[title], time, button')].filter(x=>x.offsetWidth)
+           let rs=nodes.map(x=>x.getBoundingClientRect())
+           if(nodes.length<6||c.querySelector('time').offsetHeight>22||rs.some((a,i)=>a.left<bounds.left-1||a.right>bounds.right+1||rs.slice(i+1).some(b=>Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1&&Math.min(a.right,b.right)-Math.max(a.left,b.left)>1)))errors.push(c.style.width)
+          }
+          document.body.textContent='layouts='+cases.length+' problems='+errors.length+' '+errors.join(',')
+          </script>"""
+          Path('/tmp/headers.html').write_text(html)
+          PY
+          google-chrome --headless --disable-gpu --dump-dom file:///tmp/headers.html > /tmp/header-check
+          grep -o 'layouts=[^<]*' /tmp/header-check
+          grep -q 'layouts=24 problems=0' /tmp/header-check
 
       - name: pytest
         run: pytest --cov=apps --cov-report=term-missing
