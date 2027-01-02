@@ -436,6 +436,15 @@ class PublishEngine:
         # Always process retries, even when no new posts are due
         self._process_retries()
 
+        # Replies have their own durable claims, cooldowns and delivery policy.
+        # Keep standalone post metrics/behavior unchanged.
+        from apps.inbox.scheduled import poll_scheduled_replies
+
+        try:
+            poll_scheduled_replies()
+        except Exception:
+            logger.exception("Scheduled reply poll failed")
+
         return published_count
 
     def _get_due_platform_posts(self):

@@ -135,6 +135,7 @@ class InboxMessage(models.Model):
 class InboxReply(models.Model):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
+        SCHEDULED = "scheduled", "Scheduled"
         SENT = "sent", "Sent"
         FAILED = "failed", "Failed"
 
@@ -171,6 +172,58 @@ class InboxReply(models.Model):
 
     def __str__(self):
         return f"{self.get_status_display()} reply by {self.author} ({self.created_at:%Y-%m-%d %H:%M})"
+
+
+class ScheduledReply(models.Model):
+    """An approved threaded reply, independent of inbox synchronization."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SCHEDULED = "scheduled", "Scheduled"
+        SENDING = "sending", "Sending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    social_account = models.ForeignKey("social_accounts.SocialAccount", on_delete=models.CASCADE)
+    inbox_reply = models.OneToOneField(
+        InboxReply, null=True, blank=True, on_delete=models.SET_NULL, related_name="scheduled_delivery"
+    )
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    platform_parent_id = models.CharField(max_length=255)
+    platform_parent_url = models.URLField(max_length=2000, blank=True, default="")
+    parent_author_username = models.CharField(max_length=255, blank=True, default="")
+    parent_text_snapshot = models.TextField(blank=True, default="")
+    parent_extra = models.JSONField(default=dict, blank=True)
+    body = models.TextField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+    scheduled_at = models.DateTimeField(null=True, blank=True)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    attempt_count = models.PositiveIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    waiting_on_limit = models.BooleanField(default=False)
+    delivery_uncertain = models.BooleanField(default=False)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    platform_reply_id = models.CharField(max_length=255, blank=True, default="")
+    platform_reply_url = models.URLField(max_length=2000, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["status", "scheduled_at"], name="scheduled_reply_due_idx"),
+            models.Index(fields=["social_account", "status"], name="scheduled_reply_account_idx"),
+        ]
+
+
+class ReplyPublishGate(models.Model):
+    """Persistent account-wide cooldown, shared by all publisher processes."""
+
+    social_account = models.OneToOneField("social_accounts.SocialAccount", on_delete=models.CASCADE, primary_key=True)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    waiting_on_limit = models.BooleanField(default=False)
 
 
 class InternalNote(models.Model):

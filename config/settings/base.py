@@ -814,3 +814,7 @@ if INTELLIGENCE_ENABLED:
                 f"localhost / 127.0.0.1 dev tunnels) — current value would "
                 f"leak Intelligence API keys in transit."
             )
+
+# Per-account pacing for scheduled threaded replies; the publisher enforces
+# a 30-second minimum even if an operator configures a lower value.
+SCHEDULED_REPLY_SPACING_SECONDS = env.int("SCHEDULED_REPLY_SPACING_SECONDS", default=60)

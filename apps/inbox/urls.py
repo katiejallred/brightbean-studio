@@ -7,6 +7,11 @@ from . import views
 app_name = "inbox"
 
 urlpatterns = [
+    path("scheduled-replies/", views.scheduled_replies, name="scheduled_replies"),
+    path("scheduled-replies/create/", views.schedule_direct_reply, name="schedule_direct_reply"),
+    path("scheduled-replies/<uuid:reply_id>/", views.manage_scheduled_reply, name="manage_scheduled_reply"),
+    path("<uuid:message_id>/reply/schedule/", views.schedule_message_reply, name="schedule_message_reply"),
+    path("replies/<uuid:reply_id>/schedule/", views.schedule_inbox_draft, name="schedule_inbox_draft"),
     # Main inbox feed
     path("", views.inbox_feed, name="feed"),
     path("sync-status/", views.inbox_sync_status, name="sync_status"),

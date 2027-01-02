@@ -28,7 +28,8 @@ from apps.api.pagination import decode_offset_cursor, encode_offset_cursor
 from apps.api.schemas import PostResponse
 from apps.composer.models import PlatformPost, Post
 from apps.composer.services import create_post, transition_platform_post
-from apps.inbox.models import InboxMessage, InboxReply
+from apps.inbox import scheduled as reply_queue
+from apps.inbox.models import InboxMessage, InboxReply, ScheduledReply
 from apps.inbox.services import (
     ReplyStateError,
     create_reply_draft,
@@ -1460,7 +1461,7 @@ register_tool(
         name="create_reply_draft",
         description=(
             "Draft a reply to an inbox message. The draft is saved but NOT sent to the platform; "
-            "a human can review it in the inbox, or call send_reply to deliver it. Requires the "
+            "a human can review it in the inbox, call send_reply to deliver it now, or schedule_reply_draft for later. Requires the "
             "use_inbox permission (drafting is not sending)."
         ),
         input_schema={
@@ -1598,7 +1599,7 @@ register_tool(
             "Deliver a reply to an inbox message's platform. Either pass `reply_id` to send an "
             "existing draft, or `message_id` + `body` to create and send in one step. On a "
             "platform refusal the reply is kept in `failed` state (retry with the same reply_id) "
-            "and an error is returned. Requires the reply_from_inbox permission."
+            "and an error is returned. For future delivery use schedule_reply or schedule_reply_draft. Requires the reply_from_inbox permission."
         ),
         input_schema={
             "type": "object",
@@ -1627,3 +1628,223 @@ register_tool(
         handler=_send_reply,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# Scheduled threaded replies (also work when a parent has not synced).
+# ---------------------------------------------------------------------------
+
+
+def _scheduled_reply_qs(api_key):
+    return ScheduledReply.objects.filter(
+        social_account__workspace_id=api_key.workspace_id,
+        social_account_id__in=_inbox_allowed_account_ids(api_key),
+    ).select_related("social_account")
+
+
+def _get_scheduled_reply(api_key, reply_id):
+    try:
+        return _scheduled_reply_qs(api_key).get(pk=_parse_uuid(reply_id, "reply_id"))
+    except ScheduledReply.DoesNotExist as exc:
+        raise JsonRpcError(INVALID_PARAMS, "Reply not found") from exc
+
+
+def _schedule_permissions(context):
+    _require_perm(context, "reply_from_inbox")
+    _require_perm(context, "publish_directly")
+
+
+def _required(args, key):
+    if key not in args:
+        raise JsonRpcError(INVALID_PARAMS, f"{key} is required")
+    return args[key]
+
+
+def _reply_queue_result(operation):
+    try:
+        return _wrap_text(reply_queue.serialize(operation()))
+    except ValueError as exc:
+        raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+
+def _schedule_reply(args, context):
+    _schedule_permissions(context)
+    key = context["api_key"]
+    account = _resolve_allowed_account(key, _required(args, "social_account_id"))
+    if account.workspace_id != key.workspace_id:
+        raise JsonRpcError(INVALID_PARAMS, "Social account not found")
+    return _reply_queue_result(
+        lambda: reply_queue.schedule_reply(
+            account=account,
+            parent_id=_required(args, "platform_parent_id"),
+            parent_url=args.get("platform_parent_url", ""),
+            body=_required(args, "body"),
+            scheduled_at=_parse_iso_datetime(_required(args, "scheduled_at"), "scheduled_at"),
+            author=key.issued_by if key.issued_by_id else None,
+            parent_author_username=args.get("parent_author_username", ""),
+            parent_text_snapshot=args.get("parent_text_snapshot", ""),
+        )
+    )
+
+
+def _schedule_reply_draft(args, context):
+    _schedule_permissions(context)
+    key = context["api_key"]
+    reply_id = _required(args, "reply_id")
+    when = _parse_iso_datetime(_required(args, "scheduled_at"), "scheduled_at")
+    queued = _scheduled_reply_qs(key).filter(pk=_parse_uuid(reply_id, "reply_id")).first()
+    if queued:
+        return _reply_queue_result(lambda: reply_queue.update_scheduled_reply(queued, scheduled_at=when))
+    draft = _get_inbox_reply_for_key(key, reply_id)
+    return _reply_queue_result(lambda: reply_queue.schedule_reply_draft(draft, scheduled_at=when))
+
+
+def _cancel_scheduled_reply(args, context):
+    _schedule_permissions(context)
+    reply = _get_scheduled_reply(context["api_key"], _required(args, "reply_id"))
+    return _reply_queue_result(lambda: reply_queue.update_scheduled_reply(reply, action="cancel"))
+
+
+def _edit_scheduled_reply(args, context):
+    _schedule_permissions(context)
+    reply = _get_scheduled_reply(context["api_key"], _required(args, "reply_id"))
+    when = _parse_iso_datetime(args["scheduled_at"], "scheduled_at") if "scheduled_at" in args else None
+    if when is None and "body" not in args and "action" not in args:
+        raise JsonRpcError(INVALID_PARAMS, "Provide body, scheduled_at, or action")
+    return _reply_queue_result(
+        lambda: reply_queue.update_scheduled_reply(
+            reply,
+            body=args.get("body"),
+            scheduled_at=when,
+            action=args.get("action", "edit"),
+        )
+    )
+
+
+def _list_scheduled_replies(args, context):
+    _require_perm(context, "use_inbox")
+    key = context["api_key"]
+    qs = _scheduled_reply_qs(key)
+    status = args.get("status")
+    if status is not None:
+        if status not in ScheduledReply.Status.values:
+            raise JsonRpcError(INVALID_PARAMS, "Invalid reply status")
+        qs = qs.filter(status=status)
+    if "social_account_id" in args:
+        account = _resolve_allowed_account(key, args["social_account_id"])
+        qs = qs.filter(social_account=account)
+    try:
+        limit = int(args.get("limit", 50))
+        offset = decode_offset_cursor(args.get("cursor"))
+        if not 1 <= limit <= 100:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMS, "Invalid pagination: limit must be 1–100 and cursor must be valid") from exc
+    order = args.get("order", "soonest")
+    if order not in ("soonest", "newest"):
+        raise JsonRpcError(INVALID_PARAMS, "order must be soonest or newest")
+    qs = qs.order_by("scheduled_at" if order == "soonest" else "-created_at", "id")
+    rows = list(qs[offset : offset + limit + 1])
+    return _wrap_text(
+        {
+            "replies": [reply_queue.serialize(reply) for reply in rows[:limit]],
+            "limit": limit,
+            "next_cursor": encode_offset_cursor(offset + limit) if len(rows) > limit else None,
+        }
+    )
+
+
+_REPLY_ID = {"type": "string", "format": "uuid"}
+_REPLY_DATE = {"type": "string", "format": "date-time", "description": "ISO 8601 timestamp with UTC offset (prefer Z)."}
+_REPLY_BODY = {"type": "string", "minLength": 1, "maxLength": 10000}
+
+for _name, _description, _handler, _properties, _required_fields, _read_only in [
+    (
+        "schedule_reply",
+        "Approve and schedule a true threaded reply to a native platform parent ID, even if it has not synced to inbox. "
+        "Supply the native ID (not a public URL); optionally include its URL for reference. "
+        "Returns queue reply ID, UTC schedule, status and advisory write-budget warning. "
+        "Requires reply_from_inbox and publish_directly permissions.",
+        _schedule_reply,
+        {
+            "social_account_id": _REPLY_ID,
+            "platform_parent_id": {"type": "string", "minLength": 1, "maxLength": 255},
+            "platform_parent_url": {"type": "string", "format": "uri", "maxLength": 2000},
+            "parent_author_username": {
+                "type": "string",
+                "maxLength": 255,
+                "description": "Optional known parent author for the queue.",
+            },
+            "parent_text_snapshot": {
+                "type": "string",
+                "maxLength": 10000,
+                "description": "Optional known parent text for the queue.",
+            },
+            "body": _REPLY_BODY,
+            "scheduled_at": _REPLY_DATE,
+        },
+        ["social_account_id", "platform_parent_id", "body", "scheduled_at"],
+        False,
+    ),
+    (
+        "schedule_reply_draft",
+        "Schedule an existing inbox reply draft, or reschedule a queue reply by its ID. "
+        "Requires reply_from_inbox and publish_directly permissions.",
+        _schedule_reply_draft,
+        {"reply_id": _REPLY_ID, "scheduled_at": _REPLY_DATE},
+        ["reply_id", "scheduled_at"],
+        False,
+    ),
+    (
+        "cancel_scheduled_reply",
+        "Move a queued scheduled reply back to draft; does not delete it. Cannot cancel a send already started. "
+        "Requires reply_from_inbox and publish_directly permissions.",
+        _cancel_scheduled_reply,
+        {"reply_id": _REPLY_ID},
+        ["reply_id"],
+        False,
+    ),
+    (
+        "edit_scheduled_reply",
+        "Edit body or reschedule a queued reply, or request send_now/retry (account cooldown still applies). "
+        "Unconfirmed deliveries cannot be retried. Requires reply_from_inbox and publish_directly permissions.",
+        _edit_scheduled_reply,
+        {
+            "reply_id": _REPLY_ID,
+            "body": _REPLY_BODY,
+            "scheduled_at": _REPLY_DATE,
+            "action": {"type": "string", "enum": ["edit", "send_now", "retry"]},
+        },
+        ["reply_id"],
+        False,
+    ),
+    (
+        "list_scheduled_replies",
+        "List account-allowlisted queue replies with thread parent, body, UTC time, status, rate-limit wait and budget warning. "
+        "Filter by account/status; page with next_cursor, sort soonest (default) or newest. Requires use_inbox.",
+        _list_scheduled_replies,
+        {
+            "social_account_id": _REPLY_ID,
+            "status": {"type": "string", "enum": list(ScheduledReply.Status.values)},
+            "order": {"type": "string", "enum": ["soonest", "newest"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            "cursor": {"type": "string"},
+        },
+        [],
+        True,
+    ),
+]:
+    register_tool(
+        Tool(
+            name=_name,
+            description=_description,
+            handler=_handler,
+            read_only=_read_only,
+            input_schema={
+                "type": "object",
+                "properties": _properties,
+                "required": _required_fields,
+                "additionalProperties": False,
+            },
+        )
+    )

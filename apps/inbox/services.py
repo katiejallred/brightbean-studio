@@ -71,6 +71,19 @@ def reply_failure_reason(exc: Exception) -> str:
     return "the platform rejected it. Try again, or reconnect the account if this keeps happening."
 
 
+def dispatch_comment_reply(account, parent_id: str, body: str, *, extra=None):
+    """Shared adapter dispatch for immediate and scheduled threaded replies."""
+    from apps.publisher.engine import _resolve_publish_credentials
+
+    provider = get_provider(account.platform, _resolve_publish_credentials(account))
+    return provider.reply_to_comment(
+        access_token=account.oauth_access_token,
+        comment_id=parent_id,
+        text=body,
+        extra=extra or {},
+    )
+
+
 def _dispatch_to_platform(message: InboxMessage, body: str, *, origin=PROGRAMMATIC, actor=None) -> str:
     """Post ``body`` back to the platform and return the platform's reply ID.
 
@@ -80,9 +93,6 @@ def _dispatch_to_platform(message: InboxMessage, body: str, *, origin=PROGRAMMAT
     from apps.publisher.engine import _resolve_publish_credentials
 
     account = message.social_account
-    credentials = _resolve_publish_credentials(account)
-    provider = get_provider(account.platform, credentials)
-
     # The messaging endpoints address a person, not a message, so carry the
     # sender's platform-scoped ID alongside the original payload.
     extra = dict(message.extra or {})
@@ -91,13 +101,10 @@ def _dispatch_to_platform(message: InboxMessage, body: str, *, origin=PROGRAMMAT
         extra.setdefault("recipient_id", recipient)
 
     if message.message_type in _COMMENT_LIKE_TYPES:
-        result = provider.reply_to_comment(
-            access_token=account.oauth_access_token,
-            comment_id=message.platform_message_id,
-            text=body,
-            extra=extra,
-        )
+        result = dispatch_comment_reply(account, message.platform_message_id, body, extra=extra)
     else:
+        credentials = _resolve_publish_credentials(account)
+        provider = get_provider(account.platform, credentials)
         policy = reply_eligibility(message, origin=origin, actor=actor, credentials=credentials)
         if not policy["can_send"]:
             raise MessagingError(policy["reason"], platform=account.platform)
