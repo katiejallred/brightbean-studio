@@ -2,7 +2,9 @@
 {# One pending reply: a draft awaiting review, or a failed send awaiting retry. #}
 <div class="rounded-lg border px-3 py-2.5 {% if draft.status == 'failed' %}border-red-200 bg-red-50{% else %}border-stone-200 bg-stone-50{% endif %}">
     <div class="flex items-center gap-2 mb-1">
-        {% if draft.status == 'failed' %}
+        {% if draft.status == 'scheduled' %}
+        <span class="badge-pill">{% if draft.scheduled_delivery.delivery_uncertain %}Delivery unconfirmed{% elif draft.scheduled_delivery.status == "failed" %}Scheduled delivery failed{% elif draft.scheduled_delivery.waiting_on_limit %}Waiting on platform limit{% else %}In reply queue{% endif %}</span>
+        {% elif draft.status == 'failed' %}
         <span class="badge-pill" style="background: #fee2e2; color: #b91c1c;">Failed</span>
         {% else %}
         <span class="badge-pill" style="background: var(--surface-2); color: var(--stone-600, #57534e);">Draft</span>
@@ -14,6 +16,10 @@
     {% if draft.status == 'failed' and draft.send_error %}
     <p class="text-[11px] text-red-700 mt-1">Last attempt failed: {{ draft.send_error }}</p>
     {% endif %}
+    {% if draft.status == 'scheduled' %}
+    {% if draft.scheduled_delivery.status == "failed" %}<p class="text-xs text-red-700 mt-1">{{ draft.scheduled_delivery.last_error }}</p>{% endif %}
+    <a class="text-xs font-semibold underline" href="{% url 'inbox:scheduled_replies' workspace_id=workspace.id %}">Manage scheduled reply</a>
+    {% else %}
     <div class="flex items-center gap-2 mt-2">
         <button hx-post="{% url 'inbox:send_reply_draft' workspace_id=workspace.id reply_id=draft.id %}"
                 {% if not reply_eligibility.can_send %}disabled{% endif %}
@@ -31,4 +37,14 @@
             Discard
         </button>
     </div>
+    {% if draft.status == 'draft' and can_schedule_reply and request.workspace_membership.effective_permissions.reply_from_inbox and request.workspace_membership.effective_permissions.publish_directly %}
+    <form method="post" action="{% url 'inbox:schedule_inbox_draft' workspace_id=workspace.id reply_id=draft.id %}" class="flex flex-wrap gap-2 mt-2 items-end">
+        {% csrf_token %}
+        <label class="text-xs">Schedule ({{ workspace.effective_timezone|default:"UTC" }})
+            <input type="datetime-local" name="scheduled_at" required class="block rounded border border-stone-200 p-1 text-xs">
+        </label>
+        <button class="rounded-full border border-stone-200 px-3 py-1 text-xs" type="submit">Schedule draft</button>
+    </form>
+    {% endif %}
+    {% endif %}
 </div>

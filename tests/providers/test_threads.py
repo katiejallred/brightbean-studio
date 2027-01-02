@@ -82,3 +82,12 @@ class TestRefreshToken:
             "grant_type": "th_refresh_token",
             "access_token": "current-long-lived",
         }
+
+
+def test_reply_to_comment_publishes_a_threaded_reply():
+    with patch.object(ThreadsProvider, "_request") as request:
+        request.side_effect = [_response({"id": "account"}), _response({"id": "container"}), _response({"id": "reply"})]
+        result = ThreadsProvider(CREDENTIALS).reply_to_comment("token", "parent", "Thanks!")
+    assert request.call_args_list[1].kwargs["data"]["reply_to_id"] == "parent"
+    assert request.call_args_list[2].kwargs["data"]["creation_id"] == "container"
+    assert result.platform_message_id == "reply"

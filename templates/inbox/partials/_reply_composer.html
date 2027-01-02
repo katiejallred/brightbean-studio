@@ -1,7 +1,7 @@
 {% load humanize %}
 <!-- Reply composer -->
 <div class="border-t border-stone-200 px-5 py-3 flex-shrink-0" style="background: var(--surface-1);"
-     x-data="{ mode: 'reply', noteText: '', replyText: '' }">
+     x-data="{ mode: 'reply', noteText: '', replyText: '', scheduleTime: '', scheduleOpen: false }">
 
     <!-- Pending draft replies (agent-created or saved for later) -->
     {% if draft_replies %}
@@ -69,9 +69,21 @@
                       rows="2"
                       class="w-full px-3 py-2 text-[13px] bg-white border border-stone-200 rounded-lg resize-none focus:outline-none focus:border-orange-400 focus:ring-2 focus:ring-orange-100 transition-all"
                       required></textarea>
-            <div class="flex {% if message.social_account.platform == 'youtube' %}flex-col sm:flex-row gap-2{% endif %} items-center justify-between mt-2">
+            {% if can_schedule_reply and request.workspace_membership.effective_permissions.reply_from_inbox and request.workspace_membership.effective_permissions.publish_directly %}
+            <div x-show="scheduleOpen" x-cloak class="mt-2 rounded-lg border border-stone-200 p-2">
+                <label class="block text-xs text-stone-600" for="reply-schedule-time">Schedule for ({{ workspace.effective_timezone|default:"UTC" }})</label>
+                <input id="reply-schedule-time" type="datetime-local" name="scheduled_at" x-model="scheduleTime" class="mt-1 w-full rounded border border-stone-200 p-2 text-sm">
+                <button type="button" hx-post="{% url 'inbox:schedule_message_reply' workspace_id=workspace.id message_id=message.id %}"
+                        hx-swap="none" :disabled="!replyText.trim() || !scheduleTime"
+                        class="mt-2 px-3 py-1.5 rounded-full text-white text-xs font-semibold disabled:opacity-40" style="background: var(--primary);">Schedule reply</button>
+            </div>
+            {% endif %}
+            <div class="flex flex-wrap gap-2 items-center justify-between mt-2">
                 <p class="text-[10px] text-stone-400">Reply will be posted on {% if message.social_account.platform == "youtube" %}YouTube{% else %}{{ message.social_account.get_platform_display|default:message.social_account.platform|title }}{% endif %}</p>
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                    {% if can_schedule_reply and request.workspace_membership.effective_permissions.reply_from_inbox and request.workspace_membership.effective_permissions.publish_directly %}
+                    <button type="button" @click="scheduleOpen = !scheduleOpen" class="px-3 py-1.5 text-xs font-semibold border border-stone-200 rounded-full">Schedule</button>
+                    {% endif %}
                     <button type="button"
                             hx-post="{% url 'inbox:save_reply_draft' workspace_id=workspace.id message_id=message.id %}"
                             hx-target="#inbox-detail-panel"
@@ -85,7 +97,7 @@
                             class="btn-primary-hover inline-flex items-center gap-1.5 px-4 py-1.5 text-[12px] font-semibold text-white rounded-full transition-all duration-150 cursor-pointer"
                             style="background: var(--primary); box-shadow: var(--shadow-primary);">
                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-                        Send Reply
+                        Send now
                     </button>
                 </div>
             </div>

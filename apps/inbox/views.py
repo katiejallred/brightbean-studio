@@ -2,14 +2,18 @@
 
 import logging
 import uuid
+from zoneinfo import ZoneInfo
 
+from django import forms
+from django.contrib import messages as flash_messages
 from django.contrib.auth.decorators import login_required
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.paginator import Paginator
 from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_datetime
 from django.views.decorators.http import require_POST
 
 from apps.members.decorators import require_permission
@@ -19,6 +23,7 @@ from apps.notifications.models import EventType
 from apps.social_accounts.models import SocialAccount
 from apps.workspaces.models import Workspace
 
+from . import scheduled as reply_queue
 from . import services as inbox_services
 from .conversations import (
     annotate_dm_conversations,
@@ -46,6 +51,7 @@ from .models import (
     InboxSLAConfig,
     InternalNote,
     SavedReply,
+    ScheduledReply,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +103,7 @@ def _detail_context(workspace, message, *, actor=None):
         "status_choices": InboxMessage.Status.choices,
         "attachments": message.attachments,
         "reply_eligibility": inbox_services.reply_eligibility(message, origin="web_inbox", actor=actor),
+        "can_schedule_reply": reply_queue.supports_scheduling(message),
         "dm_conversation": dm_conversation,
         "dm_inbound_count": len(inbound),
     }
@@ -731,3 +738,161 @@ def sla_config(request, workspace_id):
 
     context = {"workspace": workspace, "form": form, "config": config}
     return render(request, "inbox/sla_config.html", context)
+
+
+def _schedule_time(workspace, value):
+    # Match the composer/calendar's configured workspace timezone. Django's
+    # form conversion rejects ambiguous or nonexistent DST wall times.
+    with timezone.override(ZoneInfo(workspace.effective_timezone or "UTC")):
+        try:
+            return forms.DateTimeField().clean(value)
+        except ValidationError as exc:
+            raise ValueError("Choose a valid date and time in the workspace timezone.") from exc
+
+
+def _queue_redirect(workspace):
+    return redirect("inbox:scheduled_replies", workspace_id=workspace.id)
+
+
+@login_required
+@require_permission("use_inbox")
+def scheduled_replies(request, workspace_id):
+    workspace = _get_workspace(request, workspace_id)
+    rows = ScheduledReply.objects.filter(social_account__workspace=workspace).select_related("social_account")
+    status = request.GET.get("status", "")
+    if status in ScheduledReply.Status.values:
+        rows = rows.filter(status=status)
+    account_id = request.GET.get("account", "")
+    try:
+        if account_id:
+            rows = rows.filter(social_account_id=uuid.UUID(account_id))
+    except ValueError:
+        account_id = ""
+    page = Paginator(rows.order_by("scheduled_at", "created_at", "id"), 30).get_page(request.GET.get("page"))
+    for row in page:
+        payload = reply_queue.serialize(row)
+        row.budget_warning = payload["budget_warning"]
+        row.waiting_for_platform = payload["waiting_on_limit"]
+        row.effective_retry = parse_datetime(payload["next_attempt_at"]) if payload["next_attempt_at"] else None
+    return render(
+        request,
+        "inbox/scheduled_replies.html",
+        {
+            "workspace": workspace,
+            "page": page,
+            "status": status,
+            "account_id": account_id,
+            "statuses": ScheduledReply.Status.choices,
+            "accounts": SocialAccount.objects.filter(workspace=workspace, platform__in=reply_queue.SUPPORTED_PLATFORMS),
+            "tz_name": workspace.effective_timezone or "UTC",
+            "can_schedule": all(
+                request.workspace_membership.effective_permissions.get(p, False)
+                for p in ("reply_from_inbox", "publish_directly")
+            ),
+        },
+    )
+
+
+@login_required
+@require_permission("reply_from_inbox")
+@require_permission("publish_directly")
+@require_POST
+def schedule_direct_reply(request, workspace_id):
+    workspace = _get_workspace(request, workspace_id)
+    try:
+        account_id = uuid.UUID(request.POST.get("social_account_id", ""))
+        account = get_object_or_404(SocialAccount, workspace=workspace, pk=account_id)
+        reply = reply_queue.schedule_reply(
+            account=account,
+            parent_id=request.POST.get("platform_parent_id", ""),
+            parent_url=request.POST.get("platform_parent_url", ""),
+            parent_author_username=request.POST.get("parent_author_username", ""),
+            parent_text_snapshot=request.POST.get("parent_text_snapshot", ""),
+            body=request.POST.get("body", ""),
+            scheduled_at=_schedule_time(workspace, request.POST.get("scheduled_at")),
+            author=request.user,
+        )
+        flash_messages.success(request, "Threaded reply scheduled.")
+        if warning := reply_queue.budget_warning(reply):
+            flash_messages.warning(request, warning)
+    except ValueError as exc:
+        flash_messages.error(request, str(exc))
+    return _queue_redirect(workspace)
+
+
+@login_required
+@require_permission("reply_from_inbox")
+@require_permission("publish_directly")
+@require_POST
+def schedule_message_reply(request, workspace_id, message_id):
+    workspace = _get_workspace(request, workspace_id)
+    message = get_object_or_404(InboxMessage, workspace=workspace, id=message_id)
+    try:
+        when = _schedule_time(workspace, request.POST.get("scheduled_at"))
+        if not reply_queue.supports_scheduling(message):
+            raise ValueError("This message does not support scheduled threaded replies.")
+        # The approval and creation are one transaction, so validation failures
+        # never leave behind an unintended draft.
+        from django.db import transaction
+
+        with transaction.atomic():
+            draft = inbox_services.create_reply_draft(
+                message=message, body=request.POST.get("body", ""), author=request.user
+            )
+            reply = reply_queue.schedule_reply_draft(draft, scheduled_at=when)
+    except ValueError as exc:
+        response = HttpResponse(str(exc), content_type="text/plain", status=400)
+        response["HX-Reply-Failed"] = "1"
+        return response
+    flash_messages.success(request, "Threaded reply scheduled.")
+    if warning := reply_queue.budget_warning(reply):
+        flash_messages.warning(request, warning)
+    # Full navigation exposes the queue and the scheduled reply immediately.
+    response = HttpResponse()
+    from django.urls import reverse
+
+    response["HX-Redirect"] = reverse("inbox:scheduled_replies", kwargs={"workspace_id": workspace.id})
+    return response
+
+
+@login_required
+@require_permission("reply_from_inbox")
+@require_permission("publish_directly")
+@require_POST
+def schedule_inbox_draft(request, workspace_id, reply_id):
+    workspace = _get_workspace(request, workspace_id)
+    draft = _get_workspace_reply(workspace, reply_id)
+    try:
+        reply = reply_queue.schedule_reply_draft(
+            draft, scheduled_at=_schedule_time(workspace, request.POST.get("scheduled_at"))
+        )
+        flash_messages.success(request, "Draft scheduled.")
+        if warning := reply_queue.budget_warning(reply):
+            flash_messages.warning(request, warning)
+    except ValueError as exc:
+        flash_messages.error(request, str(exc))
+    return _queue_redirect(workspace)
+
+
+@login_required
+@require_permission("reply_from_inbox")
+@require_permission("publish_directly")
+@require_POST
+def manage_scheduled_reply(request, workspace_id, reply_id):
+    workspace = _get_workspace(request, workspace_id)
+    reply = get_object_or_404(ScheduledReply, social_account__workspace=workspace, pk=reply_id)
+    action = request.POST.get("action", "")
+    try:
+        when = _schedule_time(workspace, request.POST.get("scheduled_at")) if action == "edit" else None
+        reply = reply_queue.update_scheduled_reply(
+            reply,
+            action=action,
+            scheduled_at=when,
+            body=request.POST.get("body") if action == "edit" else None,
+        )
+        flash_messages.success(request, "Reply moved to drafts." if action == "cancel" else "Reply queue updated.")
+        if warning := reply_queue.budget_warning(reply):
+            flash_messages.warning(request, warning)
+    except ValueError as exc:
+        flash_messages.error(request, str(exc))
+    return _queue_redirect(workspace)

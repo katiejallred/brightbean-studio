@@ -19,6 +19,7 @@ from .types import (
     PublishContent,
     PublishResult,
     RateLimitConfig,
+    ReplyResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -427,6 +428,30 @@ class ThreadsProvider(SocialProvider):
     # ------------------------------------------------------------------
     # Comments (replies)
     # ------------------------------------------------------------------
+
+    def reply_to_comment(self, access_token: str, comment_id: str, text: str, extra: dict | None = None) -> ReplyResult:
+        result = self.publish_comment(access_token, comment_id, text)
+        return ReplyResult(platform_message_id=result.platform_comment_id, extra=result.extra)
+
+    def get_reply_permalink(self, access_token: str, reply_id: str) -> str:
+        response = self._request(
+            "GET", f"{API_BASE}/{reply_id}", access_token=access_token, params={"fields": "permalink"}
+        )
+        return response.json().get("permalink", "")
+
+    def find_own_reply(self, access_token: str, parent_id: str, text: str, account_id: str) -> dict | None:
+        """Confirm a matching direct reply, never infer non-delivery from absence."""
+        response = self._request(
+            "GET",
+            f"{API_BASE}/{parent_id}/replies",
+            access_token=access_token,
+            params={"fields": "id,text,owner,permalink", "limit": 100},
+        )
+        for item in response.json().get("data", []):
+            owner = item.get("owner") or {}
+            if str(owner.get("id", "")) == str(account_id) and item.get("text") == text and item.get("id"):
+                return item
+        return None
 
     def publish_comment(self, access_token: str, post_id: str, text: str) -> CommentResult:
         """Reply to a thread (uses the container flow with reply_to_id)."""

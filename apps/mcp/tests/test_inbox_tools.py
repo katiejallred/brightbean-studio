@@ -347,3 +347,72 @@ class TestInboxReplyTools:
         _s, body = _call(full_client, "update_reply_draft", {"reply_id": str(reply.id), "body": "y"})
         assert body["error"]["code"] == INVALID_PARAMS
         assert "not found" in body["error"]["message"].lower()
+
+
+@pytest.mark.django_db
+def test_scheduled_reply_mcp_flow(full_client, account, other_account):
+    account.platform = "threads"
+    account.save(update_fields=["platform"])
+    args = {
+        "social_account_id": str(account.pk),
+        "platform_parent_id": "123456",
+        "platform_parent_url": "https://www.threads.com/@example/post/abc",
+        "body": "Thanks for commenting!",
+        "scheduled_at": (timezone.now() + timedelta(days=1)).isoformat(),
+    }
+    _, result = _call(full_client, "schedule_reply", args)
+    reply = _result_json(result)
+    assert reply["status"] == "scheduled"
+    _, result = _call(full_client, "list_scheduled_replies", {"social_account_id": str(account.pk)})
+    assert _result_json(result)["replies"][0]["reply_id"] == reply["reply_id"]
+    _, result = _call(full_client, "cancel_scheduled_reply", {"reply_id": reply["reply_id"]})
+    assert _result_json(result)["status"] == "draft"
+    _, result = _call(full_client, "schedule_reply", {**args, "social_account_id": str(other_account.pk)})
+    assert "allowlist" in result["error"]["message"]
+
+
+@pytest.mark.django_db
+def test_scheduled_reply_denied_for_draft_key(draft_only_client, account):
+    _, result = _call(
+        draft_only_client,
+        "schedule_reply",
+        {
+            "social_account_id": str(account.pk),
+            "platform_parent_id": "123",
+            "body": "Hi",
+            "scheduled_at": timezone.now().isoformat(),
+        },
+    )
+    assert "reply_from_inbox" in result["error"]["message"]
+
+
+@pytest.mark.django_db
+def test_scheduled_reply_tools_discoverable(full_client):
+    result = full_client.post(
+        MCP_URL, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), content_type="application/json"
+    ).json()
+    tools = {item["name"]: item for item in result["result"]["tools"]}
+    assert {
+        "schedule_reply",
+        "schedule_reply_draft",
+        "cancel_scheduled_reply",
+        "list_scheduled_replies",
+    } <= tools.keys()
+    assert "platform_parent_id" in tools["schedule_reply"]["inputSchema"]["required"]
+
+
+@pytest.mark.django_db
+def test_schedule_existing_inbox_draft_mcp(full_client, message):
+    _, result = _call(full_client, "create_reply_draft", {"message_id": str(message.pk), "body": "Reply"})
+    draft_id = _result_json(result)["id"]
+    _, result = _call(
+        full_client,
+        "schedule_reply_draft",
+        {"reply_id": draft_id, "scheduled_at": (timezone.now() + timedelta(days=1)).isoformat()},
+    )
+    scheduled_reply = _result_json(result)
+    assert scheduled_reply["inbox_reply_id"] == draft_id
+    assert scheduled_reply["status"] == "scheduled"
+    _, result = _call(full_client, "cancel_scheduled_reply", {"reply_id": scheduled_reply["reply_id"]})
+    assert _result_json(result)["status"] == "draft"
+    assert InboxReply.objects.get(pk=draft_id).status == "draft"
